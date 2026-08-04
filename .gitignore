@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+pr.diff
+review_a.md
+review_b.md
+review_a.raw.md
+review_b.raw.md
+.env

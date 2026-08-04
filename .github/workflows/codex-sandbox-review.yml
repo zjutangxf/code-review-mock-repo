@@ -1,0 +1,87 @@
+name: Codex Sandbox PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write   # 允许回帖 PR 评论
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    env:
+      # 火山引擎 / 方舟凭证（从仓库 Secrets 注入）
+      VOLCENGINE_ACCESS_KEY: ${{ secrets.VOLCENGINE_ACCESS_KEY }}
+      VOLCENGINE_SECRET_KEY: ${{ secrets.VOLCENGINE_SECRET_KEY }}
+      MODEL_API_KEY:         ${{ secrets.MODEL_API_KEY }}
+      AGENTKIT_SANDBOX_TTL:  "3600"                 # 沙箱生命周期（秒），180~86400
+      TOS_BUCKET:            ${{ secrets.AGENTKIT_TOS_BUCKET }}
+      # gh 用于回帖
+      GH_TOKEN:              ${{ secrets.GITHUB_TOKEN }}
+      PR_NUMBER:             ${{ github.event.pull_request.number }}
+      HEAD_SHA:              ${{ github.event.pull_request.head.sha }}
+      REPO:                  ${{ github.repository }}
+
+    steps:
+      - name: Checkout（需要完整历史以取 diff）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 取 PR diff 与元信息
+        run: |
+          gh pr diff "$PR_NUMBER" > pr.diff
+          echo "REPO=$REPO  PR=$PR_NUMBER  HEAD_SHA=$HEAD_SHA"
+          wc -l pr.diff
+
+      - name: 安装 uv 与 AgentKit CLI
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          uv venv --python 3.12
+          source .venv/bin/activate
+          uv pip install agentkit-sdk-python==0.6.4 veadk-python
+          echo "PATH=$PWD/.venv/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: 创建沙箱工具（指定模型与 TOS 桶）
+        run: |
+          agentkit sandbox create \
+            --model-name deepseek-v4-flash-260425 \
+            ${TOS_BUCKET:+--tos-bucket "$TOS_BUCKET"}
+
+      - name: 基于 SPEC A 评审（沙箱内跑 Codex，同步返回）
+        run: |
+          SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-A"
+          PROMPT="你是资深代码评审者。请严格依据下面的《评审方案 SPEC A》，对随后的 PR diff 逐维度评审，用中文 Markdown 输出，评论需带严重度标签（[CRITICAL]/[MAJOR]/[MINOR]/[NIT]）。
+
+          ===== 评审方案 SPEC A =====
+          $(cat specs/SPEC_A.md)
+
+          ===== PR DIFF（仓库 $REPO，PR #$PR_NUMBER，head_sha $HEAD_SHA）=====
+          $(cat pr.diff)"
+          agentkit sandbox exec --session-id "$SID" \
+            --command "codex exec --skip-git-repo-check \"$PROMPT\"" \
+            | tee review_a.raw.md
+
+      - name: 基于 SPEC B 评审（安全审计）
+        run: |
+          SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
+          PROMPT="你是资深应用安全工程师。请严格依据下面的《评审方案 SPEC B（OWASP Top 10 安全审计）》，对随后的 PR diff 做安全审计，用中文 Markdown 输出发现（Finding），带严重度（Critical/High/Medium/Low）与修复建议。
+
+          ===== 评审方案 SPEC B =====
+          $(cat specs/SPEC_B.md)
+
+          ===== PR DIFF（仓库 $REPO，PR #$PR_NUMBER，head_sha $HEAD_SHA）=====
+          $(cat pr.diff)"
+          agentkit sandbox exec --session-id "$SID" \
+            --command "codex exec --skip-git-repo-check \"$PROMPT\"" \
+            | tee review_b.raw.md
+
+      - name: 回帖两条 PR 评论
+        run: |
+          { echo "## 🤖 代码评审（SPEC A · 系统化评审）"; echo; cat review_a.raw.md; } > review_a.md
+          { echo "## 🔒 代码评审（SPEC B · 安全审计 / OWASP）"; echo; cat review_b.raw.md; } > review_b.md
+          gh pr comment "$PR_NUMBER" --body-file review_a.md
+          gh pr comment "$PR_NUMBER" --body-file review_b.md
