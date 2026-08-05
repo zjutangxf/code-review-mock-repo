@@ -29,8 +29,15 @@ jobs:
       SANDBOX_MODEL_NAME:    "deepseek-v4-pro-260425"
       # 沙箱内工作目录（默认用户 gem 对 / 无写权限，用 /tmp 下可写目录）
       SBX_WORKDIR:           "/tmp/review"
-      # 每次 codex 评审的 runner 侧硬超时（秒），防止任何挂起拖到 GitHub 6h 上限
-      REVIEW_TIMEOUT:        "900"
+      # 单条 sandbox shell 命令的两道硬性上限（均由 CLI/服务端写死、不可调）：
+      #   1) SANDBOX_EXEC_TIMEOUT=300s —— 命令执行总时长上限（CLI 源码 shell.ts 硬编码）
+      #   2) no_change_timeout≈120s   —— 命令连续无输出（静默）上限（服务端）
+      # 故采用“后台异步 + 短轮询”绕开：codex 后台跑（不占用单条命令时长），
+      # 再用一系列短查询命令轮询结果文件，每条都秒回、有输出，两道墙都不触发。
+      # 轮询间隔（秒）
+      POLL_INTERVAL:         "15"
+      # 单个 SPEC 评审的整体最长等待（秒），到点判失败，防止无限等待
+      REVIEW_MAX_WAIT:       "1800"
 
     steps:
       - name: Checkout（需要完整历史以取 diff）
@@ -45,11 +52,12 @@ jobs:
           echo "REPO=$REPO  PR=$PR_NUMBER  HEAD_SHA=$HEAD_SHA"
           wc -l pr.diff specs/SPEC_A.md specs/SPEC_B.md
 
-      - name: 写入 sandbox shell 输出解析脚本
+      - name: 写入辅助脚本（JSON 解析 + 异步评审驱动）
         run: |
           set -euo pipefail
-          # agentkit sandbox shell 返回结构化 JSON：{success, data:{output, exit_code, full_output_file_path}}。
-          # 该脚本从 JSON 提取真实命令输出；命令失败（success=false 或 exit_code!=0）时非零退出，杜绝“假成功”。
+          # ---- parse_sb.py：从 sandbox shell 的 JSON 里取真实输出 ----
+          # 返回结构：{success, data:{output, exit_code, status, ...}}。
+          # 命令失败（success=false / exit_code!=0）时非零退出，杜绝“假成功”。
           cat > parse_sb.py <<'PY'
           import json, sys
           d = json.load(open(sys.argv[1]))
@@ -59,10 +67,68 @@ jobs:
           data = d.get("data") or {}
           out = data.get("output")
           sys.stdout.write("" if out is None else out)
-          ec = data.get("exit_code", 0) or 0
-          sys.exit(0 if ec == 0 else int(ec))
+          ec = data.get("exit_code", 0)
+          ec = 0 if ec is None else ec
+          sys.exit(0 if ec == 0 else 1)
           PY
-          echo "parse_sb.py 就绪"
+
+          # ---- run_review.sh：后台异步跑 codex + 短轮询取结果 ----
+          # 用法：run_review.sh <SID> <SPEC_B64> <DIFF_B64> <SPEC_FILE> <RESULT_FILE> <PROMPT_B64> <OUT_RAW>
+          # 绕开单条 shell 命令的 300s/120s 上限：codex 后台运行，主循环只发短查询命令。
+          # 所有变长内容（SPEC/diff/prompt/launcher）一律 base64 传输，绝不进 shell 命令串。
+          cat > run_review.sh <<'SH'
+          set -euo pipefail
+          SID="$1"; SPEC_B64="$2"; DIFF_B64="$3"; SPEC_FILE="$4"; RESULT_FILE="$5"; PROMPT_B64="$6"; OUT_RAW="$7"
+          WD="$SBX_WORKDIR"
+
+          # 1) 上传 SPEC、diff、prompt（均 base64）
+          agentkit sandbox shell --sid "$SID" \
+            --command "mkdir -p $WD && echo $SPEC_B64 | base64 -d > $WD/$SPEC_FILE && echo $DIFF_B64 | base64 -d > $WD/pr.diff && echo $PROMPT_B64 | base64 -d > $WD/prompt.txt && wc -l $WD/$SPEC_FILE $WD/pr.diff $WD/prompt.txt" > up.json
+          python3 parse_sb.py up.json
+
+          # 2) 生成 launcher.sh（在沙箱内跑 codex，读 prompt.txt，结束落 done/fail 标记），
+          #    base64 注入沙箱后 nohup 后台执行；本次 shell 调用秒返回，不占命令时长。
+          LAUNCHER="#!/bin/bash
+          cd $WD
+          codex exec --skip-git-repo-check \"\$(cat prompt.txt)\" > codex.log 2>&1
+          if [ -s $RESULT_FILE ]; then touch done.flag; else echo CODEX_NO_OUTPUT >> codex.log; touch fail.flag; fi"
+          LAUNCHER_B64="$(printf '%s' "$LAUNCHER" | base64 -w0)"
+          agentkit sandbox shell --sid "$SID" \
+            --command "cd $WD && rm -f done.flag fail.flag codex.log $RESULT_FILE && echo $LAUNCHER_B64 | base64 -d > launcher.sh && chmod +x launcher.sh && { nohup bash launcher.sh >/dev/null 2>&1 & } && echo LAUNCHED" > launch.json
+          python3 parse_sb.py launch.json; echo
+
+          # 3) 轮询结果（每次都是短命令，秒回且有输出，不触发 120s 静默超时）
+          WAITED=0
+          while :; do
+            agentkit sandbox shell --sid "$SID" \
+              --command "cd $WD && if [ -f done.flag ]; then echo STATE=DONE; elif [ -f fail.flag ]; then echo STATE=FAIL; else echo STATE=RUNNING; fi; echo LOG_TAIL:; tail -n 2 codex.log 2>/dev/null || true" > poll.json
+            STATE_OUT="$(python3 parse_sb.py poll.json)"
+            echo "[$(date +%H:%M:%S)] 已等待 ${WAITED}s -> $(echo "$STATE_OUT" | head -1)"
+            case "$STATE_OUT" in
+              STATE=DONE*) echo "codex 完成"; break;;
+              STATE=FAIL*)
+                echo "::error::codex 执行失败，日志尾部："
+                agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
+                python3 parse_sb.py errlog.json | tail -60 || true
+                exit 1;;
+            esac
+            if [ "$WAITED" -ge "$REVIEW_MAX_WAIT" ]; then
+              echo "::error::等待 codex 超过 ${REVIEW_MAX_WAIT}s，判定超时"
+              agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
+              python3 parse_sb.py errlog.json | tail -60 || true
+              exit 1
+            fi
+            sleep "$POLL_INTERVAL"; WAITED=$((WAITED + POLL_INTERVAL))
+          done
+
+          # 4) 取回结果文件（与 codex 冗长 stdout 隔离）；文件为空/不存在则非零退出，本步失败
+          agentkit sandbox shell --sid "$SID" --command "cat $WD/$RESULT_FILE" > read.json
+          python3 parse_sb.py read.json > "$OUT_RAW"
+          if [ ! -s "$OUT_RAW" ]; then echo "::error::$RESULT_FILE 为空"; exit 1; fi
+          echo "----- $OUT_RAW 预览 -----"; head -40 "$OUT_RAW"
+          SH
+          chmod +x run_review.sh
+          echo "parse_sb.py 与 run_review.sh 就绪"
 
       - name: 安装 AgentKit CLI（standalone 二进制，无需 Node）
         run: |
@@ -108,46 +174,27 @@ jobs:
           python3 parse_sb.py smoke.json
           echo   # 换行
 
-      - name: 基于 SPEC A 评审（session A，与 B 文件系统隔离）
+      - name: 基于 SPEC A 评审（session A，与 B 文件系统隔离，异步+轮询）
         run: |
           set -euo pipefail
           SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-A"
           # 会话文件系统彼此隔离，故本会话自行上传所需文件（不依赖其它会话）。
-          # base64 只含 [A-Za-z0-9+/=]，是 shell 安全字符；SPEC 里的反引号/引号在此彻底失效。
+          # SPEC/diff/prompt 一律 base64 传输；codex 后台异步跑、主循环短轮询，绕开 300s/120s 上限。
           SPEC_A_B64="$(base64 -w0 specs/SPEC_A.md)"
           DIFF_B64="$(base64 -w0 pr.diff)"
-          # 1) 上传：解码落成文件（工作目录在 /tmp 下，沙箱默认用户可写）
-          agentkit sandbox shell --sid "$SID" \
-            --command "mkdir -p $SBX_WORKDIR && echo $SPEC_A_B64 | base64 -d > $SBX_WORKDIR/spec_a.md && echo $DIFF_B64 | base64 -d > $SBX_WORKDIR/pr.diff && wc -l $SBX_WORKDIR/spec_a.md $SBX_WORKDIR/pr.diff" > up_a.json
-          python3 parse_sb.py up_a.json
-          # 2) 评审：codex 读取文件并把结果写入 review_a.md（prompt 为静态短文本，无特殊字符）
           PROMPT_A="请阅读当前目录下的 spec_a.md 评审方案与 pr.diff 本次改动，严格依据评审方案对改动逐维度评审。使用中文 Markdown 输出，每条问题标注严重度标签 CRITICAL 或 MAJOR 或 MINOR 或 NIT。请将最终评审结果完整写入当前目录的 review_a.md 文件，不要输出与评审无关的内容。"
-          timeout "$REVIEW_TIMEOUT" agentkit sandbox shell --sid "$SID" \
-            --exec-dir "$SBX_WORKDIR" \
-            --command "codex exec --skip-git-repo-check '$PROMPT_A'" > codex_a.json || { echo '::error::SPEC A codex 执行失败或超时'; cat codex_a.json 2>/dev/null | head -60; exit 1; }
-          # 3) 取回结果文件（与 codex 冗长 stdout 隔离）；文件不存在则退出码非零，本步失败
-          agentkit sandbox shell --sid "$SID" \
-            --command "cat $SBX_WORKDIR/review_a.md" > read_a.json
-          python3 parse_sb.py read_a.json > review_a.raw.md
-          echo "----- review_a.raw.md 预览 -----"; head -40 review_a.raw.md
+          PROMPT_A_B64="$(printf '%s' "$PROMPT_A" | base64 -w0)"
+          bash run_review.sh "$SID" "$SPEC_A_B64" "$DIFF_B64" "spec_a.md" "review_a.md" "$PROMPT_A_B64" "review_a.raw.md"
 
-      - name: 基于 SPEC B 评审（session B，安全审计）
+      - name: 基于 SPEC B 评审（session B，安全审计，异步+轮询）
         run: |
           set -euo pipefail
           SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
           SPEC_B_B64="$(base64 -w0 specs/SPEC_B.md)"
           DIFF_B64="$(base64 -w0 pr.diff)"
-          agentkit sandbox shell --sid "$SID" \
-            --command "mkdir -p $SBX_WORKDIR && echo $SPEC_B_B64 | base64 -d > $SBX_WORKDIR/spec_b.md && echo $DIFF_B64 | base64 -d > $SBX_WORKDIR/pr.diff && wc -l $SBX_WORKDIR/spec_b.md $SBX_WORKDIR/pr.diff" > up_b.json
-          python3 parse_sb.py up_b.json
           PROMPT_B="请阅读当前目录下的 spec_b.md 安全审计方案与 pr.diff 本次改动，严格依据 OWASP Top 10 方案对改动做安全审计。使用中文 Markdown 输出每条发现 Finding，标注严重度 Critical 或 High 或 Medium 或 Low，并给出修复建议。请将最终结果完整写入当前目录的 review_b.md 文件，不要输出与审计无关的内容。"
-          timeout "$REVIEW_TIMEOUT" agentkit sandbox shell --sid "$SID" \
-            --exec-dir "$SBX_WORKDIR" \
-            --command "codex exec --skip-git-repo-check '$PROMPT_B'" > codex_b.json || { echo '::error::SPEC B codex 执行失败或超时'; cat codex_b.json 2>/dev/null | head -60; exit 1; }
-          agentkit sandbox shell --sid "$SID" \
-            --command "cat $SBX_WORKDIR/review_b.md" > read_b.json
-          python3 parse_sb.py read_b.json > review_b.raw.md
-          echo "----- review_b.raw.md 预览 -----"; head -40 review_b.raw.md
+          PROMPT_B_B64="$(printf '%s' "$PROMPT_B" | base64 -w0)"
+          bash run_review.sh "$SID" "$SPEC_B_B64" "$DIFF_B64" "spec_b.md" "review_b.md" "$PROMPT_B_B64" "review_b.raw.md"
 
       - name: 回帖两条 PR 评论
         run: |
