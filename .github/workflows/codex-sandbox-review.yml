@@ -12,17 +12,21 @@ jobs:
   review:
     runs-on: ubuntu-latest
     env:
-      # 火山引擎 / 方舟凭证（从仓库 Secrets 注入）
+      # ---- 火山引擎账号凭证（CLI 用它换取 STS，无需浏览器 SSO）----
+      # 变量名与 agentkit CLI 读取的一致（见 `strings ak` 中的 env.VOLCENGINE_ACCESS_KEY / VOLCENGINE_SECRET_KEY）
       VOLCENGINE_ACCESS_KEY: ${{ secrets.VOLCENGINE_ACCESS_KEY }}
       VOLCENGINE_SECRET_KEY: ${{ secrets.VOLCENGINE_SECRET_KEY }}
-      MODEL_API_KEY:         ${{ secrets.MODEL_API_KEY }}
-      AGENTKIT_SANDBOX_TTL:  "3600"                 # 沙箱生命周期（秒），180~86400
-      TOS_BUCKET:            ${{ secrets.AGENTKIT_TOS_BUCKET }}
+      # ---- 注入到沙箱里给 codex 用的方舟模型 Key（CLI 默认读 ARK_API_KEY）----
+      ARK_API_KEY:           ${{ secrets.MODEL_API_KEY }}
+      # 沙箱会话生命周期（秒）。CLI 读取 AGENTKIT_SANDBOX_TTL
+      AGENTKIT_SANDBOX_TTL:  "3600"
       # gh 用于回帖
       GH_TOKEN:              ${{ secrets.GITHUB_TOKEN }}
       PR_NUMBER:             ${{ github.event.pull_request.number }}
       HEAD_SHA:              ${{ github.event.pull_request.head.sha }}
       REPO:                  ${{ github.repository }}
+      # 注入沙箱 coding agent 的模型（可按需改）
+      SANDBOX_MODEL_NAME:    "deepseek-v4-pro-260425"
 
     steps:
       - name: Checkout（需要完整历史以取 diff）
@@ -36,22 +40,37 @@ jobs:
           echo "REPO=$REPO  PR=$PR_NUMBER  HEAD_SHA=$HEAD_SHA"
           wc -l pr.diff
 
-      - name: 安装 uv 与 AgentKit CLI
+      - name: 安装 AgentKit CLI（standalone 二进制，无需 Node）
         run: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          uv venv --python 3.12
-          source .venv/bin/activate
-          uv pip install agentkit-sdk-python==0.6.4 veadk-python
-          echo "PATH=$PWD/.venv/bin:$PATH" >> "$GITHUB_ENV"
+          # 官方安装脚本（见文档「环境准备」）。默认装到 ~/.agentkit，
+          # 并在 ~/.local/bin 建 agentkit / ak 兼容软链。
+          wget -qO- https://agentkit-cli.tos-cn-beijing.volces.com/install.sh | sh
+          # 实测安装目录：二进制在 ~/.agentkit/ak，软链在 ~/.local/bin/agentkit
+          echo "$HOME/.agentkit"   >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin"  >> "$GITHUB_PATH"
 
-      - name: 创建沙箱工具（指定模型与 TOS 桶）
+      - name: 校验 CLI 就绪
+        run: agentkit --version
+
+      - name: 创建 Codex 沙箱工具（一个沙箱，供 A/B 两个会话共用）
+        id: sandbox
         run: |
+          # create 支持 --json，从中解析出新建沙箱工具的 tool_id。
+          # CodeEnv = 可跑代码的沙箱；模型 Key 走上面的 ARK_API_KEY。
           agentkit sandbox create \
-            --model-name deepseek-v4-flash-260425 \
-            ${TOS_BUCKET:+--tos-bucket "$TOS_BUCKET"}
+            --tool-type CodeEnv \
+            --tool-name "pr-review-${PR_NUMBER}-${HEAD_SHA:0:7}" \
+            --model-name "$SANDBOX_MODEL_NAME" \
+            --json > sandbox_create.json
+          cat sandbox_create.json
+          TOOL_ID="$(python3 -c "import json,sys; d=json.load(open('sandbox_create.json')); print(d.get('tool_id') or d.get('toolId') or (d.get('data') or {}).get('tool_id',''))")"
+          if [ -z "$TOOL_ID" ]; then echo "无法从 create 输出解析 tool_id"; exit 1; fi
+          echo "创建的沙箱 TOOL_ID=$TOOL_ID"
+          # 传给后续步骤，同时导出为 CLI 认可的环境变量，省去每条命令重复 --tool-id
+          echo "tool_id=$TOOL_ID" >> "$GITHUB_OUTPUT"
+          echo "AGENTKIT_SANDBOX_TOOL_ID=$TOOL_ID" >> "$GITHUB_ENV"
 
-      - name: 基于 SPEC A 评审（沙箱内跑 Codex，同步返回）
+      - name: 基于 SPEC A 评审（session A，与 B 文件系统隔离）
         run: |
           SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-A"
           PROMPT="你是资深代码评审者。请严格依据下面的《评审方案 SPEC A》，对随后的 PR diff 逐维度评审，用中文 Markdown 输出，评论需带严重度标签（[CRITICAL]/[MAJOR]/[MINOR]/[NIT]）。
@@ -61,11 +80,14 @@ jobs:
 
           ===== PR DIFF（仓库 $REPO，PR #$PR_NUMBER，head_sha $HEAD_SHA）=====
           $(cat pr.diff)"
-          agentkit sandbox exec --session-id "$SID" \
+          # exec 为同步调用，命令跑完即返回；--sid 决定会话，A/B 用不同 sid 天然隔离。
+          # tool-id 已通过 AGENTKIT_SANDBOX_TOOL_ID 环境变量提供。
+          agentkit sandbox exec \
+            --sid "$SID" \
             --command "codex exec --skip-git-repo-check \"$PROMPT\"" \
             | tee review_a.raw.md
 
-      - name: 基于 SPEC B 评审（安全审计）
+      - name: 基于 SPEC B 评审（session B，安全审计）
         run: |
           SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
           PROMPT="你是资深应用安全工程师。请严格依据下面的《评审方案 SPEC B（OWASP Top 10 安全审计）》，对随后的 PR diff 做安全审计，用中文 Markdown 输出发现（Finding），带严重度（Critical/High/Medium/Low）与修复建议。
@@ -75,7 +97,8 @@ jobs:
 
           ===== PR DIFF（仓库 $REPO，PR #$PR_NUMBER，head_sha $HEAD_SHA）=====
           $(cat pr.diff)"
-          agentkit sandbox exec --session-id "$SID" \
+          agentkit sandbox exec \
+            --sid "$SID" \
             --command "codex exec --skip-git-repo-check \"$PROMPT\"" \
             | tee review_b.raw.md
 
@@ -85,3 +108,8 @@ jobs:
           { echo "## 🔒 代码评审（SPEC B · 安全审计 / OWASP）"; echo; cat review_b.raw.md; } > review_b.md
           gh pr comment "$PR_NUMBER" --body-file review_a.md
           gh pr comment "$PR_NUMBER" --body-file review_b.md
+
+      - name: 清理沙箱工具（避免残留计费）
+        if: always() && steps.sandbox.outputs.tool_id != ''
+        run: |
+          agentkit sandbox delete --tool-id "${{ steps.sandbox.outputs.tool_id }}" --force || true
