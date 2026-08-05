@@ -128,7 +128,53 @@ jobs:
           echo "----- $OUT_RAW 预览 -----"; head -40 "$OUT_RAW"
           SH
           chmod +x run_review.sh
-          echo "parse_sb.py 与 run_review.sh 就绪"
+
+          # ---- pr_comment.py：按隐藏标记 upsert PR 评论（有则更新、无则新建）----
+          # 用法：pr_comment.py <marker> <body_file>
+          # 依赖 env：GH_TOKEN、REPO(owner/repo)、PR_NUMBER。GitHub Issues 评论 API 即 PR 评论。
+          cat > pr_comment.py <<'PY'
+          import json, os, sys, urllib.request
+          marker = sys.argv[1]
+          body = open(sys.argv[2], encoding="utf-8").read()
+          token, repo, pr = os.environ["GH_TOKEN"], os.environ["REPO"], os.environ["PR_NUMBER"]
+          api = "https://api.github.com"
+          hidden = "<!-- %s -->" % marker
+          full_body = hidden + "\n" + body
+
+          def req(method, url, data=None):
+              r = urllib.request.Request(url, method=method,
+                  data=json.dumps(data).encode() if data is not None else None,
+                  headers={"Authorization": "token %s" % token,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "User-Agent": "codex-review-bot"})
+              with urllib.request.urlopen(r) as resp:
+                  return json.load(resp)
+
+          # 翻页查找带标记的历史评论
+          existing = None
+          page = 1
+          while True:
+              items = req("GET", "%s/repos/%s/issues/%s/comments?per_page=100&page=%d" % (api, repo, pr, page))
+              if not items:
+                  break
+              for c in items:
+                  if hidden in (c.get("body") or ""):
+                      existing = c["id"]
+                      break
+              if existing or len(items) < 100:
+                  break
+              page += 1
+
+          if existing:
+              req("PATCH", "%s/repos/%s/issues/comments/%d" % (api, repo, existing), {"body": full_body})
+              print("已更新评论 #%d（标记 %s）" % (existing, marker))
+          else:
+              c = req("POST", "%s/repos/%s/issues/%s/comments" % (api, repo, pr), {"body": full_body})
+              print("已新建评论 #%d（标记 %s）" % (c["id"], marker))
+          PY
+
+          echo "parse_sb.py、run_review.sh、pr_comment.py 就绪"
 
       - name: 安装 AgentKit CLI（standalone 二进制，无需 Node）
         run: |
@@ -182,7 +228,7 @@ jobs:
           # SPEC/diff/prompt 一律 base64 传输；codex 后台异步跑、主循环短轮询，绕开 300s/120s 上限。
           SPEC_A_B64="$(base64 -w0 specs/SPEC_A.md)"
           DIFF_B64="$(base64 -w0 pr.diff)"
-          PROMPT_A="请阅读当前目录下的 spec_a.md 评审方案与 pr.diff 本次改动，严格依据评审方案对改动逐维度评审。使用中文 Markdown 输出，每条问题标注严重度标签 CRITICAL 或 MAJOR 或 MINOR 或 NIT。请将最终评审结果完整写入当前目录的 review_a.md 文件，不要输出与评审无关的内容。"
+          PROMPT_A="请阅读当前目录下的 spec_a.md 评审方案与 pr.diff 本次改动，严格依据评审方案对改动逐维度评审。使用中文 Markdown 输出，每条问题标注严重度标签 CRITICAL 或 MAJOR 或 MINOR 或 NIT。请将最终评审结果完整写入当前目录的 review_a.md 文件，不要输出与评审无关的内容。在 review_a.md 的最后另起一行，输出一行机器可读汇总，格式严格为 REVIEW_META critical=<数字> major=<数字> minor=<数字> nit=<数字>，数字为你本次评审各严重度问题的条数，该行不得包含任何其它字符。"
           PROMPT_A_B64="$(printf '%s' "$PROMPT_A" | base64 -w0)"
           bash run_review.sh "$SID" "$SPEC_A_B64" "$DIFF_B64" "spec_a.md" "review_a.md" "$PROMPT_A_B64" "review_a.raw.md"
 
@@ -192,17 +238,45 @@ jobs:
           SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
           SPEC_B_B64="$(base64 -w0 specs/SPEC_B.md)"
           DIFF_B64="$(base64 -w0 pr.diff)"
-          PROMPT_B="请阅读当前目录下的 spec_b.md 安全审计方案与 pr.diff 本次改动，严格依据 OWASP Top 10 方案对改动做安全审计。使用中文 Markdown 输出每条发现 Finding，标注严重度 Critical 或 High 或 Medium 或 Low，并给出修复建议。请将最终结果完整写入当前目录的 review_b.md 文件，不要输出与审计无关的内容。"
+          PROMPT_B="请阅读当前目录下的 spec_b.md 安全审计方案与 pr.diff 本次改动，严格依据 OWASP Top 10 方案对改动做安全审计。使用中文 Markdown 输出每条发现 Finding，标注严重度 Critical 或 High 或 Medium 或 Low，并给出修复建议。请将最终结果完整写入当前目录的 review_b.md 文件，不要输出与审计无关的内容。在 review_b.md 的最后另起一行，输出一行机器可读汇总，格式严格为 REVIEW_META critical=<数字> high=<数字> medium=<数字> low=<数字>，数字为你本次审计各严重度发现的条数，该行不得包含任何其它字符。"
           PROMPT_B_B64="$(printf '%s' "$PROMPT_B" | base64 -w0)"
           bash run_review.sh "$SID" "$SPEC_B_B64" "$DIFF_B64" "spec_b.md" "review_b.md" "$PROMPT_B_B64" "review_b.raw.md"
 
-      - name: 回帖两条 PR 评论
+      - name: 回帖 PR 评论（按标记 upsert，复审时更新而非堆积）
         run: |
           set -euo pipefail
-          { echo "## 🤖 代码评审（SPEC A · 系统化评审）"; echo; cat review_a.raw.md; } > review_a.md
-          { echo "## 🔒 代码评审（SPEC B · 安全审计 / OWASP）"; echo; cat review_b.raw.md; } > review_b.md
-          gh pr comment "$PR_NUMBER" --body-file review_a.md
-          gh pr comment "$PR_NUMBER" --body-file review_b.md
+          # 展示正文里去掉机器可读的 REVIEW_META 行（仅用于门禁，不需给人看）
+          { echo "## 🤖 代码评审（SPEC A · 系统化评审）"; echo; grep -v '^REVIEW_META ' review_a.raw.md; } > review_a.md
+          { echo "## 🔒 代码评审（SPEC B · 安全审计 / OWASP）"; echo; grep -v '^REVIEW_META ' review_b.raw.md; } > review_b.md
+          # 固定隐藏标记 → 同一 PR 复审时定位旧评论并更新，避免重复堆积
+          python3 pr_comment.py "codex-review:A" review_a.md
+          python3 pr_comment.py "codex-review:B" review_b.md
+
+      - name: 合并门禁（发现 CRITICAL 则让检查失败，挡住合并）
+        run: |
+          set -euo pipefail
+          # 从两份评审的 REVIEW_META 行提取 critical 计数（缺失则按 0）
+          get_crit() { grep -m1 '^REVIEW_META ' "$1" 2>/dev/null | grep -oE 'critical=[0-9]+' | grep -oE '[0-9]+' || echo 0; }
+          CA="$(get_crit review_a.raw.md)"; CB="$(get_crit review_b.raw.md)"
+          CA="${CA:-0}"; CB="${CB:-0}"
+          TOTAL=$((CA + CB))
+          {
+            echo "## 🚦 代码评审门禁"
+            echo
+            echo "| 来源 | Critical 数 |"
+            echo "|---|---|"
+            echo "| SPEC A · 系统化评审 | $CA |"
+            echo "| SPEC B · 安全审计 | $CB |"
+            echo "| **合计** | **$TOTAL** |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "❌ 发现 $TOTAL 个 CRITICAL 问题，门禁不通过，PR 不应合并。" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::代码评审发现 $TOTAL 个 CRITICAL 问题（A=$CA, B=$CB），合并门禁失败"
+            exit 1
+          fi
+          echo "✅ 未发现 CRITICAL 问题，门禁通过。" >> "$GITHUB_STEP_SUMMARY"
+          echo "门禁通过：无 CRITICAL 问题"
 
       - name: 清理沙箱工具（避免残留计费）
         if: always() && steps.sandbox_create.outputs.tool_id != ''
