@@ -72,6 +72,20 @@ jobs:
           sys.exit(0 if ec == 0 else 1)
           PY
 
+          # ---- redact.py：脱敏过滤器，打印诊断日志前屏蔽 key/token/secret 等敏感值 ----
+          # 读 stdin 逐行脱敏后写 stdout，避免失败/超时路径把凭据泄露进 CI 日志。
+          cat > redact.py <<'PY'
+          import re, sys
+          # 已知前缀型凭据：方舟/OpenAI 风格 sk-、GitHub ghp_/github_pat_、火山 AKLT、Bearer
+          PREFIX = re.compile(r'(sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKLT[A-Za-z0-9]{6,}|(?i:bearer)\s+[A-Za-z0-9._-]{8,})')
+          # key=value / "key": "value" 形式，键名含敏感词则屏蔽其值
+          KV = re.compile(r'(?i)(api[_-]?key|access[_-]?key|secret[_-]?key|secret|token|password|passwd|credential|authorization)([\"\']?\s*[:=]\s*[\"\']?)([^\s\"\',]+)')
+          for line in sys.stdin:
+              line = PREFIX.sub('***REDACTED***', line)
+              line = KV.sub(lambda m: m.group(1) + m.group(2) + '***REDACTED***', line)
+              sys.stdout.write(line)
+          PY
+
           # ---- run_review.sh：后台异步跑 codex + 短轮询取结果 ----
           # 用法：run_review.sh <SID> <SPEC_B64> <DIFF_B64> <SPEC_FILE> <RESULT_FILE> <PROMPT_B64> <OUT_RAW>
           # 绕开单条 shell 命令的 300s/120s 上限：codex 后台运行，主循环只发短查询命令。
@@ -107,15 +121,15 @@ jobs:
             case "$STATE_OUT" in
               STATE=DONE*) echo "codex 完成"; break;;
               STATE=FAIL*)
-                echo "::error::codex 执行失败，日志尾部："
+                echo "::error::codex 执行失败，日志尾部（已脱敏）："
                 agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
-                python3 parse_sb.py errlog.json | tail -60 || true
+                python3 parse_sb.py errlog.json | tail -60 | python3 redact.py || true
                 exit 1;;
             esac
             if [ "$WAITED" -ge "$REVIEW_MAX_WAIT" ]; then
-              echo "::error::等待 codex 超过 ${REVIEW_MAX_WAIT}s，判定超时"
+              echo "::error::等待 codex 超过 ${REVIEW_MAX_WAIT}s，判定超时（日志已脱敏）"
               agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
-              python3 parse_sb.py errlog.json | tail -60 || true
+              python3 parse_sb.py errlog.json | tail -60 | python3 redact.py || true
               exit 1
             fi
             sleep "$POLL_INTERVAL"; WAITED=$((WAITED + POLL_INTERVAL))
@@ -174,7 +188,7 @@ jobs:
               print("已新建评论 #%d（标记 %s）" % (c["id"], marker))
           PY
 
-          echo "parse_sb.py、run_review.sh、pr_comment.py 就绪"
+          echo "parse_sb.py、redact.py、run_review.sh、pr_comment.py 就绪"
 
       - name: 安装 AgentKit CLI（standalone 二进制，无需 Node）
         run: |
