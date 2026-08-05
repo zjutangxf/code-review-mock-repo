@@ -7,3 +7,6 @@ review_b.md
 review_a.raw.md
 review_b.raw.md
 .env
+.agentkit/
+*.json
+!package.json
