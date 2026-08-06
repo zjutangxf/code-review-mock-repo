@@ -86,62 +86,75 @@ jobs:
               sys.stdout.write(line)
           PY
 
-          # ---- run_review.sh：后台异步跑 codex + 短轮询取结果 ----
-          # 用法：run_review.sh <SID> <SPEC_B64> <DIFF_B64> <SPEC_FILE> <RESULT_FILE> <PROMPT_B64> <OUT_RAW>
-          # 绕开单条 shell 命令的 300s/120s 上限：codex 后台运行，主循环只发短查询命令。
+          # ---- launch_review.sh：上传 SPEC/diff/prompt 并后台拉起 codex（秒回，不阻塞）----
+          # 用法：launch_review.sh <TAG> <SID> <SPEC_B64> <DIFF_B64> <SPEC_FILE> <RESULT_FILE> <PROMPT_B64>
+          # 拆出“启动”阶段：A、B 可先后各自秒回地拉起，随后两个 codex 在沙箱内并行运行。
+          # TAG 仅用于本地临时 JSON 文件命名，避免同一步内 A/B 互相覆盖。
           # 所有变长内容（SPEC/diff/prompt/launcher）一律 base64 传输，绝不进 shell 命令串。
-          cat > run_review.sh <<'SH'
+          cat > launch_review.sh <<'SH'
           set -euo pipefail
-          SID="$1"; SPEC_B64="$2"; DIFF_B64="$3"; SPEC_FILE="$4"; RESULT_FILE="$5"; PROMPT_B64="$6"; OUT_RAW="$7"
+          TAG="$1"; SID="$2"; SPEC_B64="$3"; DIFF_B64="$4"; SPEC_FILE="$5"; RESULT_FILE="$6"; PROMPT_B64="$7"
           WD="$SBX_WORKDIR"
 
           # 1) 上传 SPEC、diff、prompt（均 base64）
           agentkit sandbox shell --sid "$SID" \
-            --command "mkdir -p $WD && echo $SPEC_B64 | base64 -d > $WD/$SPEC_FILE && echo $DIFF_B64 | base64 -d > $WD/pr.diff && echo $PROMPT_B64 | base64 -d > $WD/prompt.txt && wc -l $WD/$SPEC_FILE $WD/pr.diff $WD/prompt.txt" > up.json
-          python3 parse_sb.py up.json
+            --command "mkdir -p $WD && echo $SPEC_B64 | base64 -d > $WD/$SPEC_FILE && echo $DIFF_B64 | base64 -d > $WD/pr.diff && echo $PROMPT_B64 | base64 -d > $WD/prompt.txt && wc -l $WD/$SPEC_FILE $WD/pr.diff $WD/prompt.txt" > "up_$TAG.json"
+          python3 parse_sb.py "up_$TAG.json"
 
           # 2) 生成 launcher.sh（在沙箱内跑 codex，读 prompt.txt，结束落 done/fail 标记），
           #    base64 注入沙箱后 nohup 后台执行；本次 shell 调用秒返回，不占命令时长。
           LAUNCHER="#!/bin/bash
           cd $WD
           codex exec --skip-git-repo-check \"\$(cat prompt.txt)\" > codex.log 2>&1
+          # 回退：codex 有时把评审打到 stdout 而非写结果文件；结果文件为空但 codex.log 有内容时用后者兜底，避免硬失败
+          if [ ! -s $RESULT_FILE ] && [ -s codex.log ]; then cp codex.log $RESULT_FILE; fi
           if [ -s $RESULT_FILE ]; then touch done.flag; else echo CODEX_NO_OUTPUT >> codex.log; touch fail.flag; fi"
           LAUNCHER_B64="$(printf '%s' "$LAUNCHER" | base64 -w0)"
           agentkit sandbox shell --sid "$SID" \
-            --command "cd $WD && rm -f done.flag fail.flag codex.log $RESULT_FILE && echo $LAUNCHER_B64 | base64 -d > launcher.sh && chmod +x launcher.sh && { nohup bash launcher.sh >/dev/null 2>&1 & } && echo LAUNCHED" > launch.json
-          python3 parse_sb.py launch.json; echo
+            --command "cd $WD && rm -f done.flag fail.flag codex.log $RESULT_FILE && echo $LAUNCHER_B64 | base64 -d > launcher.sh && chmod +x launcher.sh && { nohup bash launcher.sh >/dev/null 2>&1 & } && echo LAUNCHED" > "launch_$TAG.json"
+          python3 parse_sb.py "launch_$TAG.json"; echo
+          SH
+          chmod +x launch_review.sh
 
-          # 3) 轮询结果（每次都是短命令，秒回且有输出，不触发 120s 静默超时）
+          # ---- wait_review.sh：轮询等待 codex 完成并取回结果（每条查询命令秒回、有输出）----
+          # 用法：wait_review.sh <TAG> <SID> <RESULT_FILE> <OUT_RAW>
+          # 绕开单条 shell 命令的 300s/120s 上限：codex 已后台运行，这里只发短查询命令。
+          cat > wait_review.sh <<'SH'
+          set -euo pipefail
+          TAG="$1"; SID="$2"; RESULT_FILE="$3"; OUT_RAW="$4"
+          WD="$SBX_WORKDIR"
+
+          # 轮询结果（每次都是短命令，秒回且有输出，不触发 120s 静默超时）
           WAITED=0
           while :; do
             agentkit sandbox shell --sid "$SID" \
-              --command "cd $WD && if [ -f done.flag ]; then echo STATE=DONE; elif [ -f fail.flag ]; then echo STATE=FAIL; else echo STATE=RUNNING; fi; echo LOG_TAIL:; tail -n 2 codex.log 2>/dev/null || true" > poll.json
-            STATE_OUT="$(python3 parse_sb.py poll.json)"
-            echo "[$(date +%H:%M:%S)] 已等待 ${WAITED}s -> $(echo "$STATE_OUT" | head -1)"
+              --command "cd $WD && if [ -f done.flag ]; then echo STATE=DONE; elif [ -f fail.flag ]; then echo STATE=FAIL; else echo STATE=RUNNING; fi; echo LOG_TAIL:; tail -n 2 codex.log 2>/dev/null || true" > "poll_$TAG.json"
+            STATE_OUT="$(python3 parse_sb.py "poll_$TAG.json")"
+            echo "[$(date +%H:%M:%S)][$TAG] 已等待 ${WAITED}s -> $(echo "$STATE_OUT" | head -1)"
             case "$STATE_OUT" in
-              STATE=DONE*) echo "codex 完成"; break;;
+              STATE=DONE*) echo "[$TAG] codex 完成"; break;;
               STATE=FAIL*)
-                echo "::error::codex 执行失败，日志尾部（已脱敏）："
-                agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
-                python3 parse_sb.py errlog.json | tail -60 | python3 redact.py || true
+                echo "::error::[$TAG] codex 执行失败，日志尾部（已脱敏）："
+                agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > "errlog_$TAG.json"
+                python3 parse_sb.py "errlog_$TAG.json" | tail -60 | python3 redact.py || true
                 exit 1;;
             esac
             if [ "$WAITED" -ge "$REVIEW_MAX_WAIT" ]; then
-              echo "::error::等待 codex 超过 ${REVIEW_MAX_WAIT}s，判定超时（日志已脱敏）"
-              agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > errlog.json
-              python3 parse_sb.py errlog.json | tail -60 | python3 redact.py || true
+              echo "::error::[$TAG] 等待 codex 超过 ${REVIEW_MAX_WAIT}s，判定超时（日志已脱敏）"
+              agentkit sandbox shell --sid "$SID" --command "cat $WD/codex.log" > "errlog_$TAG.json"
+              python3 parse_sb.py "errlog_$TAG.json" | tail -60 | python3 redact.py || true
               exit 1
             fi
             sleep "$POLL_INTERVAL"; WAITED=$((WAITED + POLL_INTERVAL))
           done
 
-          # 4) 取回结果文件（与 codex 冗长 stdout 隔离）；文件为空/不存在则非零退出，本步失败
-          agentkit sandbox shell --sid "$SID" --command "cat $WD/$RESULT_FILE" > read.json
-          python3 parse_sb.py read.json > "$OUT_RAW"
-          if [ ! -s "$OUT_RAW" ]; then echo "::error::$RESULT_FILE 为空"; exit 1; fi
-          echo "----- $OUT_RAW 预览 -----"; head -40 "$OUT_RAW"
+          # 取回结果文件（与 codex 冗长 stdout 隔离）；文件为空/不存在则非零退出，本步失败
+          agentkit sandbox shell --sid "$SID" --command "cat $WD/$RESULT_FILE" > "read_$TAG.json"
+          python3 parse_sb.py "read_$TAG.json" > "$OUT_RAW"
+          if [ ! -s "$OUT_RAW" ]; then echo "::error::[$TAG] $RESULT_FILE 为空"; exit 1; fi
+          echo "----- [$TAG] $OUT_RAW 预览 -----"; head -40 "$OUT_RAW"
           SH
-          chmod +x run_review.sh
+          chmod +x wait_review.sh
 
           # ---- pr_comment.py：按隐藏标记 upsert PR 评论（有则更新、无则新建）----
           # 用法：pr_comment.py <marker> <body_file>
@@ -188,7 +201,7 @@ jobs:
               print("已新建评论 #%d（标记 %s）" % (c["id"], marker))
           PY
 
-          echo "parse_sb.py、redact.py、run_review.sh、pr_comment.py 就绪"
+          echo "parse_sb.py、redact.py、launch_review.sh、wait_review.sh、pr_comment.py 就绪"
 
       - name: 安装 AgentKit CLI（standalone 二进制，无需 Node）
         run: |
@@ -234,27 +247,30 @@ jobs:
           python3 parse_sb.py smoke.json
           echo   # 换行
 
-      - name: 基于 SPEC A 评审（session A，与 B 文件系统隔离，异步+轮询）
+      - name: 并行评审（SPEC A + SPEC B 同一沙箱内两会话并行跑，墙钟≈max(A,B)）
         run: |
           set -euo pipefail
-          SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-A"
-          # 会话文件系统彼此隔离，故本会话自行上传所需文件（不依赖其它会话）。
-          # SPEC/diff/prompt 一律 base64 传输；codex 后台异步跑、主循环短轮询，绕开 300s/120s 上限。
+          # A、B 是两个独立 session，文件系统彼此隔离（同名 codex.log/done.flag 互不影响）。
+          # 先分别“启动”两个 codex（各自秒回、不阻塞），使二者在沙箱内并行运行；
+          # 再分别“等待”其结果。等待 A 期间 B 一直在跑，故总墙钟从 A+B 降到 max(A,B)。
+          SID_A="review-${PR_NUMBER}-${HEAD_SHA:0:7}-A"
+          SID_B="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
+          DIFF_B64="$(base64 -w0 pr.diff)"
           SPEC_A_B64="$(base64 -w0 specs/SPEC_A.md)"
-          DIFF_B64="$(base64 -w0 pr.diff)"
-          PROMPT_A="请阅读当前目录下的 spec_a.md 评审方案与 pr.diff 本次改动，严格依据评审方案对改动逐维度评审。使用中文 Markdown 输出，每条问题标注严重度标签 CRITICAL 或 MAJOR 或 MINOR 或 NIT。请将最终评审结果完整写入当前目录的 review_a.md 文件，不要输出与评审无关的内容。在 review_a.md 的最后另起一行，输出一行机器可读汇总，格式严格为 REVIEW_META critical=<数字> major=<数字> minor=<数字> nit=<数字>，数字为你本次评审各严重度问题的条数，该行不得包含任何其它字符。"
-          PROMPT_A_B64="$(printf '%s' "$PROMPT_A" | base64 -w0)"
-          bash run_review.sh "$SID" "$SPEC_A_B64" "$DIFF_B64" "spec_a.md" "review_a.md" "$PROMPT_A_B64" "review_a.raw.md"
-
-      - name: 基于 SPEC B 评审（session B，安全审计，异步+轮询）
-        run: |
-          set -euo pipefail
-          SID="review-${PR_NUMBER}-${HEAD_SHA:0:7}-B"
           SPEC_B_B64="$(base64 -w0 specs/SPEC_B.md)"
-          DIFF_B64="$(base64 -w0 pr.diff)"
+          PROMPT_A="请阅读当前目录下的 spec_a.md 评审方案与 pr.diff 本次改动，严格依据评审方案对改动逐维度评审。使用中文 Markdown 输出，每条问题标注严重度标签 CRITICAL 或 MAJOR 或 MINOR 或 NIT。请将最终评审结果完整写入当前目录的 review_a.md 文件，不要输出与评审无关的内容。在 review_a.md 的最后另起一行，输出一行机器可读汇总，格式严格为 REVIEW_META critical=<数字> major=<数字> minor=<数字> nit=<数字>，数字为你本次评审各严重度问题的条数，该行不得包含任何其它字符。"
           PROMPT_B="请阅读当前目录下的 spec_b.md 安全审计方案与 pr.diff 本次改动，严格依据 OWASP Top 10 方案对改动做安全审计。使用中文 Markdown 输出每条发现 Finding，标注严重度 Critical 或 High 或 Medium 或 Low，并给出修复建议。请将最终结果完整写入当前目录的 review_b.md 文件，不要输出与审计无关的内容。在 review_b.md 的最后另起一行，输出一行机器可读汇总，格式严格为 REVIEW_META critical=<数字> high=<数字> medium=<数字> low=<数字>，数字为你本次审计各严重度发现的条数，该行不得包含任何其它字符。"
+          PROMPT_A_B64="$(printf '%s' "$PROMPT_A" | base64 -w0)"
           PROMPT_B_B64="$(printf '%s' "$PROMPT_B" | base64 -w0)"
-          bash run_review.sh "$SID" "$SPEC_B_B64" "$DIFF_B64" "spec_b.md" "review_b.md" "$PROMPT_B_B64" "review_b.raw.md"
+
+          echo "=== 启动 SPEC A（后台）==="
+          bash launch_review.sh "A" "$SID_A" "$SPEC_A_B64" "$DIFF_B64" "spec_a.md" "review_a.md" "$PROMPT_A_B64"
+          echo "=== 启动 SPEC B（后台）==="
+          bash launch_review.sh "B" "$SID_B" "$SPEC_B_B64" "$DIFF_B64" "spec_b.md" "review_b.md" "$PROMPT_B_B64"
+
+          echo "=== 两个 codex 已并行运行，开始等待结果 ==="
+          bash wait_review.sh "A" "$SID_A" "review_a.md" "review_a.raw.md"
+          bash wait_review.sh "B" "$SID_B" "review_b.md" "review_b.raw.md"
 
       - name: 回帖 PR 评论（按标记 upsert，复审时更新而非堆积）
         run: |
