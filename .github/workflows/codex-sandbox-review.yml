@@ -106,6 +106,8 @@ jobs:
           LAUNCHER="#!/bin/bash
           cd $WD
           codex exec --skip-git-repo-check \"\$(cat prompt.txt)\" > codex.log 2>&1
+          # 回退：codex 有时把评审打到 stdout 而非写结果文件；结果文件为空但 codex.log 有内容时用后者兜底，避免硬失败
+          if [ ! -s $RESULT_FILE ] && [ -s codex.log ]; then cp codex.log $RESULT_FILE; fi
           if [ -s $RESULT_FILE ]; then touch done.flag; else echo CODEX_NO_OUTPUT >> codex.log; touch fail.flag; fi"
           LAUNCHER_B64="$(printf '%s' "$LAUNCHER" | base64 -w0)"
           agentkit sandbox shell --sid "$SID" \
