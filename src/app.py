@@ -1,25 +1,33 @@
-"""Demo module with intentional issues to trigger the Codex sandbox review.
+"""应用核心模块。
 
-刻意埋入若干可被 SPEC A（系统化评审）与 SPEC B（安全审计）命中的问题，
-用于验证 PR 评审 workflow 是否生效。请勿在生产中使用。
+修复 Issue #3：消除 SQL 注入、硬编码密钥、除零未处理三个问题。
 """
 
+import os
 import sqlite3
 
 
 def get_user(db_path, user_id):
-    # ❌ SQL 注入：直接把用户输入拼进 SQL 字符串（应使用参数化查询）
+    """按 id 查询用户。
+
+    使用参数化查询（占位符 + 参数元组），由驱动负责转义，
+    杜绝将用户输入拼接进 SQL 字符串导致的注入。
+    """
     conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    query = "SELECT * FROM users WHERE id = %s" % user_id
-    cursor.execute(query)
-    return cursor.fetchall()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+        return cursor.fetchall()
+    finally:
+        conn.close()
 
 
-# ❌ 硬编码密钥（应来自环境变量或密钥库）
-API_KEY = "sk-1234567890abcdef"
+# 密钥从环境变量读取，源码中不保留明文；未配置时为 None，由调用方决定如何处理。
+API_KEY = os.environ.get("APP_API_KEY")
 
 
 def divide(a, b):
-    # ❌ 缺少对 b == 0 的边界处理
+    """安全除法：除数为 0 时抛出带明确信息的 ValueError。"""
+    if b == 0:
+        raise ValueError("除数不能为 0")
     return a / b
