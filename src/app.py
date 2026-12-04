@@ -31,3 +31,22 @@ def divide(a, b):
     if b == 0:
         raise ValueError("除数不能为 0")
     return a / b
+
+
+import os
+import subprocess
+
+
+def render_profile(username):
+    # ❌ XSS：用户输入未转义直接拼进 HTML
+    return "<div>Welcome " + username + "</div>"
+
+
+def run_backup(filename):
+    # ❌ 命令注入：用户输入直接进 shell
+    os.system("tar -czf backup.tgz " + filename)
+
+
+def fetch_and_exec(cmd):
+    # ❌ 任意命令执行 + 未校验输入
+    return subprocess.check_output(cmd, shell=True)
